@@ -208,6 +208,14 @@ class Team:
         if not shutil.which("gh"):
             raise TeamError("Team mode needs the GitHub CLI. Install it with "
                             "'brew install gh', then run 'gh auth login'.")
+        if git(project, "rev-parse", "--is-inside-work-tree").returncode != 0:
+            raise TeamError("{} isn't a Git project. cd into the project you want the "
+                            "team to work on, such as a clone of a GitHub repo, and run "
+                            "this again.".format(project))
+        if not git(project, "remote").stdout.strip():
+            raise TeamError("This project has no GitHub remote, so there's nowhere to open "
+                            "the team issue. Push it to GitHub first, or use plain "
+                            "'delegate \"task\"' instead.")
 
     # Usage and spending ------------------------------------------------
 
