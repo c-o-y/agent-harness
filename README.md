@@ -32,6 +32,7 @@ delegate "Fix the mobile navigation and run the relevant checks"
 delegate --to codex "Review the last commit for regressions"
 delegate --to claude "Summarize how the existing tests are organized"
 delegate team "Build a contact form and review it"
+delegate pair "Build a contact form and review it"
 ```
 
 The command runs from the root of the current Git repo, or from the current directory outside Git. `delegate init` creates missing `AGENTS.md`, `CLAUDE.md`, `TASKS.md`, and `DECISIONS.md`. If you already have a `CLAUDE.md`, add `@AGENTS.md` to share your existing Codex rules with Claude. You can run tasks without initializing those files.
@@ -55,6 +56,25 @@ If you already have a status line, forward a copy of its JSON input to the comma
 If the CLI reports an authentication or provider limit error, the harness tries the other eligible agent once. A provider limit triggers a two-hour cooldown, and an authentication error triggers a five-minute cooldown. Ordinary task errors return the failing CLI's exit code. Both agents use their normal local configuration. Codex runs with workspace-write sandboxing, and Claude uses its accept-edits permission mode.
 
 The harness stores timestamps, agent names, and outcomes in `$XDG_STATE_HOME/agent-harness/usage.sqlite3` or `~/.local/state/agent-harness/usage.sqlite3`. Task prompts and output go directly to the selected CLI and terminal. Each CLI manages its own session history.
+
+## Pair mode
+
+Pair mode puts Claude and Codex to work on one goal at the same time. There's no lead and there are no rounds. From any Git project:
+
+```sh
+delegate pair "Redo the contact page and make sure it works on mobile"
+delegate pair --minutes 30 "Find and fix the Making link 404"
+```
+
+- **They talk while they work.** Each agent gets a small chat tool, served over MCP, with `send_message`, `check_messages`, and `mark_done`. They agree on a split, say which files they're taking, ask each other questions, and review each other's work.
+- **You see the conversation live** in the terminal, for example `[claude → codex] index.html is done, please review it`.
+- **You can type at any time.** Press Return and your message goes to both agents as the owner's direction.
+- **They decide when they're done.** The session ends when both agents have called `mark_done`. A new message to an agent that's done reopens its part.
+- **Each agent keeps its context.** If an agent's process ends while its partner still needs it, `delegate` resumes the same Claude or Codex session instead of starting over.
+- **Spending is covered.** If one agent is out of usage at the start, or hits its limit partway through, the other is told to finish alone.
+- **Commits happen once, at the end.** `delegate` commits the work as `[pair] <goal>`, with the same secret checks as team mode, and never pushes. The full transcript is saved under `~/.local/state/agent-harness/pair/`.
+
+Pair mode needs both CLIs installed and signed in. Unlike team mode, it doesn't use GitHub issues.
 
 ## Team mode
 

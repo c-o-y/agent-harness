@@ -64,9 +64,13 @@ def initialize(project):
             print("Created {}".format(destination))
 
 
-def open_state():
+def state_dir():
     state_home = os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state"
-    directory = Path(state_home) / "agent-harness"
+    return str(Path(state_home) / "agent-harness")
+
+
+def open_state():
+    directory = Path(state_dir())
     saved_umask = os.umask(0o077)
     try:
         directory.mkdir(parents=True, exist_ok=True)
@@ -330,8 +334,37 @@ def team_grok_configured():
     return grok_configured()
 
 
+def run_pair(args):
+    import types
+    import pair
+    parser = argparse.ArgumentParser(
+        prog="delegate pair",
+        description="Claude and Codex work one goal at the same time, talk to each other as "
+                    "they go, and stop when both say they're done. Type into the terminal to "
+                    "talk to both of them.",
+    )
+    parser.add_argument("goal", nargs="+", help="what they should accomplish")
+    parser.add_argument("--minutes", type=int, default=60,
+                        help="stop after this many minutes (default 60)")
+    options = parser.parse_args(args)
+    harness = types.SimpleNamespace(
+        start_attempt=start_attempt, finish_attempt=finish_attempt, state_dir=state_dir,
+        LIMIT_ERROR=LIMIT_ERROR, AUTH_ERROR=AUTH_ERROR,
+    )
+    try:
+        session = pair.Pair(project_root(), " ".join(options.goal), harness,
+                            minutes=max(1, options.minutes))
+        with closing(open_state()) as state:
+            return session.run(state)
+    except pair.PairError as error:
+        print("[pair] {}".format(error), file=sys.stderr)
+        return 1
+
+
 def main():
     command = sys.argv[1:2]
+    if command == ["pair"]:
+        return run_pair(sys.argv[2:])
     if command == ["team"]:
         return run_team(sys.argv[2:])
     if command == ["helper"]:
