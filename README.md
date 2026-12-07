@@ -23,6 +23,7 @@ delegate status
 delegate "Fix the mobile navigation and run the relevant checks"
 delegate --to codex "Review the last commit for regressions"
 delegate --to claude "Summarize how the existing tests are organized"
+delegate team "Build a contact form and review it"
 ```
 
 The command runs from the root of the current Git repo, or from the current directory outside Git. `delegate init` creates missing `AGENTS.md`, `CLAUDE.md`, `TASKS.md`, and `DECISIONS.md`. If you already have a `CLAUDE.md`, add `@AGENTS.md` to share your existing Codex rules with Claude. You can run tasks without initializing those files.
@@ -46,6 +47,38 @@ If you already have a status line, forward a copy of its JSON input to the comma
 If the CLI reports an authentication or provider limit error, the harness tries the other eligible agent once. A provider limit triggers a two-hour cooldown, and an authentication error triggers a five-minute cooldown. Ordinary task errors return the failing CLI's exit code. Both agents use their normal local configuration. Codex runs with workspace-write sandboxing, and Claude uses its accept-edits permission mode.
 
 The harness stores timestamps, agent names, and outcomes in `$XDG_STATE_HOME/agent-harness/usage.sqlite3` or `~/.local/state/agent-harness/usage.sqlite3`. Task prompts and output go directly to the selected CLI and terminal. Each CLI manages its own session history.
+
+## Team mode
+
+Team mode has Claude, Codex, and Grok Bot work on one goal together. From a project with a GitHub remote:
+
+```sh
+delegate team "Make the About page mobile friendly and tighten its copy"
+delegate team --issue 12            # continue a team issue
+delegate team --rounds 6 --no-grok "Refactor the build script"
+```
+
+The team uses a GitHub issue in that repo as its shared thread. Each turn posts a comment tagged with the speaker, such as `[claude]`, `[codex]`, `[grokbot]`, or `[codex · lead · round 1]`, so you can follow along on GitHub.
+
+Each round works like this:
+
+1. **The agent with more usage left leads.** The lead reads the thread in read-only mode, posts a plan, and assigns work with `ASSIGN claude: ...`, `ASSIGN codex: ...`, or `ASSIGN grokbot: ...` lines. The lead sees each agent's remaining usage and should give heavy work to whichever has more left.
+2. **Members do their parts in turn.** Claude and Codex run on your machine, can edit the project, and post a report. Grok Bot gets the question through its webhook and replies on the issue.
+3. **Spending stays balanced.** If an assigned agent is out of usage or cooling down, the other one takes the work, and the post says so, for example `codex (for claude)`.
+4. **The lead reviews.** It assigns more work or ends the run with `DONE: <summary>`. A run stops after `--rounds` rounds, 4 by default.
+
+Team mode needs the GitHub CLI: `brew install gh`, then `gh auth login`.
+
+### Connecting Grok Bot to the team
+
+Grok Bot's webhook only sends requests one way, so Grok Bot answers on the GitHub issue. Set it up once:
+
+1. In Grok Bot, connect GitHub through **Connect apps** with access to the repos you'll use team mode in.
+2. Replace the instruction in your webhook routine with this:
+
+   > You are grokbot on an AI team. Each request is JSON with `issue_url` and `ask`. Open the GitHub issue at `issue_url` and read the whole thread. Then answer `ask` as a teammate: research, advice, or review only. Don't edit code or open pull requests. Post your answer as one comment on that issue. The comment must start with the exact line `**[grokbot]**`. If a request has no `issue_url`, reply in this chat instead.
+
+`delegate` waits up to 10 minutes for that comment. You can change that with `--grok-timeout`. If no reply arrives, the team continues without Grok Bot.
 
 ## Optional helpers
 

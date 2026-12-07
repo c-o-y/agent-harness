@@ -1,0 +1,320 @@
+"""Team mode: Claude, Codex and Grok Bot work one goal through a shared GitHub issue.
+
+The issue is the team's room. Every turn is posted there as a comment that
+starts with the speaker's tag, so you can follow along on GitHub and every
+member sees what the others said.
+
+Each round:
+  1. A lead (Claude or Codex, whichever has more usage left) reads the thread
+     read-only and either assigns work or declares the goal done.
+  2. Each assigned member does its part and its report is posted.
+     Claude and Codex run on this machine and can edit the project.
+     Grok Bot gets the issue through its webhook and replies on the issue.
+  3. Work for an agent that is out of usage goes to the other one.
+"""
+
+from datetime import datetime
+import json
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+from helpers import send_to_grok
+import usage
+
+
+CODERS = ("claude", "codex")
+MEMBERS = CODERS + ("grokbot",)
+THREAD_LIMIT = 40000  # characters of thread history passed to each agent
+ASSIGN = re.compile(r"^\s*ASSIGN\s+(claude|codex|grokbot)\s*:\s*(.*)$", re.IGNORECASE)
+DONE = re.compile(r"^\s*DONE\s*:\s*(.*)$", re.IGNORECASE)
+
+LEAD_PROMPT = """You are the lead of an AI team working in this repository.
+
+Team members:
+{roster}
+
+Remaining plan usage: {budget}
+Give heavy work to the member with more usage left. Don't assign the same work twice.
+
+Goal:
+{goal}
+
+Thread so far (oldest first):
+{thread}
+
+Decide the next step. Don't edit files yourself in this turn.
+Write a short plan, then one line per assignment in exactly this form:
+ASSIGN claude: <task>
+ASSIGN codex: <task>
+ASSIGN grokbot: <question>
+Assign only what this round needs. One member is fine.
+If the goal is met, review the thread first, then reply with a single line:
+DONE: <summary of what the team delivered>
+"""
+
+MEMBER_PROMPT = """You are {name} on an AI team working in this repository.
+
+Goal:
+{goal}
+
+Thread so far (oldest first):
+{thread}
+
+Your assignment from the lead:
+{task}
+
+Do the assignment. Keep changes scoped to it. Then reply with a short report:
+what you did, which files changed, and anything a teammate needs to know.
+Your reply is posted to the team thread.
+"""
+
+ROSTER = {
+    "claude": "- claude: Claude Code. Edits files and runs commands in this repo.",
+    "codex": "- codex: OpenAI Codex. Edits files and runs commands in this repo.",
+    "grokbot": "- grokbot: Grok Bot. Research and advice only. It can't edit this repo.",
+}
+
+
+class TeamError(Exception):
+    pass
+
+
+def gh(project, *args, stdin=None):
+    result = subprocess.run(
+        ["gh"] + list(args), cwd=str(project), input=stdin,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    if result.returncode != 0:
+        raise TeamError("gh {} failed: {}".format(
+            args[0], result.stderr.decode("utf-8", "replace").strip()))
+    return result.stdout.decode("utf-8", "replace").strip()
+
+
+def open_issue(project, goal):
+    title = "Team: " + (goal.splitlines()[0][:80] if goal.strip() else "untitled goal")
+    url = gh(project, "issue", "create", "--title", title, "--body", goal)
+    match = re.search(r"/issues/(\d+)", url)
+    if not match:
+        raise TeamError("Couldn't read the new issue number from: " + url)
+    return match.group(1), url.splitlines()[-1]
+
+
+def read_issue(project, number):
+    data = json.loads(gh(project, "issue", "view", number, "--json",
+                         "title,body,comments,url"))
+    return data
+
+
+def post(project, number, speaker, text):
+    body = "**[{}]**\n\n{}".format(speaker, text.strip() or "(no output)")
+    gh(project, "issue", "comment", number, "--body-file", "-",
+       stdin=body.encode("utf-8"))
+    print("[team] {} posted to issue #{}".format(speaker, number), file=sys.stderr)
+
+
+def render(issue):
+    parts = ["Issue: {}".format(issue.get("url", ""))]
+    for comment in issue.get("comments") or []:
+        parts.append(comment.get("body", "").strip())
+    text = "\n\n---\n\n".join(parts)
+    if len(text) > THREAD_LIMIT:
+        text = "(earlier messages cut)\n\n" + text[-THREAD_LIMIT:]
+    return text
+
+
+def parse_time(value):
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+    except (ValueError, AttributeError):
+        return 0
+
+
+def parse_lead(text):
+    """Return (assignments, done_summary). Assignments may span lines."""
+    assignments, current, done = [], None, None
+    for line in text.splitlines():
+        match = ASSIGN.match(line)
+        if match:
+            current = [match.group(1).lower(), match.group(2).strip()]
+            assignments.append(current)
+            continue
+        finished = DONE.match(line)
+        if finished:
+            done = finished.group(1).strip() or "Done."
+            current = None
+            continue
+        if current is not None and line.strip():
+            current[1] = (current[1] + "\n" + line.strip()).strip()
+    return [(name, task) for name, task in assignments if task], done
+
+
+def wait_for_grok(project, number, since, timeout, poll=15):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        for comment in read_issue(project, number).get("comments") or []:
+            body = comment.get("body", "")
+            if body.lstrip().startswith("**[grokbot]**") and \
+                    parse_time(comment.get("createdAt", "")) >= since - 5:
+                return True
+        time.sleep(min(poll, max(1, deadline - time.time())))
+    return False
+
+
+class Team:
+    def __init__(self, project, goal, harness, rounds=4, grok_timeout=600, use_grok=True):
+        self.project = project
+        self.goal = goal
+        self.h = harness  # functions from the delegate script
+        self.rounds = rounds
+        self.grok_timeout = grok_timeout
+        self.coders = [agent for agent in CODERS if shutil.which(agent)]
+        self.grok = use_grok and self.h.grok_configured()
+        if not self.coders:
+            raise TeamError("Install Claude Code or Codex CLI first.")
+        if not shutil.which("gh"):
+            raise TeamError("Team mode needs the GitHub CLI. Install it with "
+                            "'brew install gh', then run 'gh auth login'.")
+
+    # Usage and spending ------------------------------------------------
+
+    def available(self, state, allowances):
+        now = int(time.time())
+        cooldowns = dict(state.execute("SELECT agent, until_at FROM cooldowns"))
+        return [agent for agent in self.coders if cooldowns.get(agent, 0) <= now
+                and all(value > 0 for value in allowances[agent].values())]
+
+    def budget_line(self, allowances):
+        parts = []
+        for agent in self.coders:
+            windows = allowances.get(agent) or {}
+            if windows:
+                tight = min(windows, key=windows.get)
+                parts.append("{} {}% ({})".format(
+                    agent, format(windows[tight], "g"), self.h.format_window(tight)))
+            else:
+                parts.append("{} unknown".format(agent))
+        return ", ".join(parts)
+
+    def pick(self, state, allowances, wanted=None):
+        """Wanted agent if it has usage, else whoever has the most left."""
+        ready = self.available(state, allowances)
+        if not ready:
+            return None
+        if wanted in ready:
+            return wanted
+        scores, _ = usage.comparable_limits(ready, allowances)
+        if scores:
+            return max(scores, key=scores.get)
+        recent = dict(state.execute(
+            "SELECT agent, COUNT(*) FROM attempts WHERE started_at >= ? GROUP BY agent",
+            (int(time.time()) - self.h.WINDOW_SECONDS,)))
+        return min(ready, key=lambda agent: recent.get(agent, 0))
+
+    def turn(self, state, agent, prompt, read_only=False):
+        attempt = self.h.start_attempt(state, agent)
+        reply = []
+        try:
+            code, status = self.h.run_agent(agent, self.project, prompt,
+                                            read_only=read_only, reply=reply)
+        except KeyboardInterrupt:
+            self.h.finish_attempt(state, attempt, agent, "interrupted")
+            raise
+        self.h.finish_attempt(state, attempt, agent, status)
+        return status, (reply[0] if reply else "")
+
+    # Main loop -----------------------------------------------------------
+
+    def run(self, state, number=None):
+        if number is None:
+            number, url = open_issue(self.project, self.goal)
+            print("[team] Team room: {}".format(url), file=sys.stderr)
+        else:
+            issue = read_issue(self.project, number)
+            self.goal = self.goal or issue.get("body") or issue.get("title", "")
+            print("[team] Continuing in {}".format(issue.get("url")), file=sys.stderr)
+        roster = "\n".join(ROSTER[agent] for agent in self.coders +
+                           (["grokbot"] if self.grok else []))
+
+        for round_number in range(1, self.rounds + 1):
+            allowances = usage.collect(state)
+            lead = self.pick(state, allowances)
+            if lead is None:
+                post(self.project, number, "delegate",
+                     "Stopping: every coding agent is out of usage or cooling down.")
+                return 75
+            budget = self.budget_line(allowances)
+            print("[team] Round {}: {} leads. Usage: {}".format(round_number, lead, budget),
+                  file=sys.stderr)
+            prompt = LEAD_PROMPT.format(roster=roster, budget=budget, goal=self.goal,
+                                        thread=render(read_issue(self.project, number)))
+            status, plan = self.turn(state, lead, prompt, read_only=True)
+            if status != "ok":
+                other = [a for a in self.available(state, usage.collect(state)) if a != lead]
+                if not other:
+                    post(self.project, number, "delegate",
+                         "Stopping: the lead ({}) failed with '{}'.".format(lead, status))
+                    return 1
+                lead = other[0]
+                status, plan = self.turn(state, lead, prompt, read_only=True)
+                if status != "ok":
+                    post(self.project, number, "delegate", "Stopping: no lead could plan.")
+                    return 1
+            post(self.project, number, "{} · lead · round {}".format(lead, round_number), plan)
+
+            assignments, done = parse_lead(plan)
+            if done is not None and not assignments:
+                print("[team] Done: {}".format(done), file=sys.stderr)
+                return 0
+            if not assignments:
+                post(self.project, number, "delegate",
+                     "The lead gave no ASSIGN lines or DONE line. Stopping.")
+                return 1
+
+            for name, task in assignments:
+                if name == "grokbot":
+                    self.ask_grok(number, task)
+                    continue
+                allowances = usage.collect(state)
+                agent = self.pick(state, allowances, wanted=name)
+                if agent is None:
+                    post(self.project, number, "delegate",
+                         "Skipped '{}' for {}: no agent has usage left.".format(task, name))
+                    continue
+                if agent != name:
+                    print("[team] {} is out of usage. {} takes it.".format(name, agent),
+                          file=sys.stderr)
+                thread = render(read_issue(self.project, number))
+                status, report = self.turn(state, agent, MEMBER_PROMPT.format(
+                    name=agent, goal=self.goal, thread=thread, task=task))
+                label = agent if agent == name else "{} (for {})".format(agent, name)
+                if status != "ok":
+                    report = "Failed with '{}'.\n\n{}".format(status, report[-2000:])
+                post(self.project, number, label, report)
+
+        post(self.project, number, "delegate",
+             "Reached the round limit ({}). Run `delegate team --issue {}` to continue."
+             .format(self.rounds, number))
+        return 0
+
+    def ask_grok(self, number, task):
+        if not self.grok:
+            post(self.project, number, "delegate",
+                 "Grok Bot isn't set up on this machine, so this was skipped: " + task)
+            return
+        issue = read_issue(self.project, number)
+        sent = time.time()
+        try:
+            send_to_grok(task, extra={"issue_url": issue.get("url"), "ask": task,
+                                      "reply_on": "github_issue"})
+        except ValueError as error:
+            post(self.project, number, "delegate", "Grok Bot request failed: {}".format(error))
+            return
+        print("[team] Waiting up to {} min for Grok Bot to reply on the issue".format(
+            self.grok_timeout // 60), file=sys.stderr)
+        if not wait_for_grok(self.project, number, sent, self.grok_timeout):
+            post(self.project, number, "delegate",
+                 "Grok Bot didn't reply within {} minutes. Continuing without it."
+                 .format(self.grok_timeout // 60))
