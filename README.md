@@ -77,6 +77,12 @@ Each round works like this:
 
 Team mode needs the GitHub CLI: `brew install gh`, then `gh auth login`.
 
+### Who the team listens to
+
+Anyone can comment on an issue in a public repo, so team mode only reads comments from team logins. By default that's the GitHub account `gh` is signed in as, which is also the account `delegate` and, through your GitHub connection, Grok Bot post with. Agents never see comments from anyone else, so a stranger can't post an `ASSIGN` line or fake a teammate's reply. If Grok Bot posts from a separate bot account, add that login with `export DELEGATE_TEAM_MEMBERS="that-login"` in `~/.zshrc`. Untagged comments from you are shown to the agents as owner direction, so you can steer a run by commenting.
+
+When `delegate` commits a member's work, it leaves out files that commonly hold secrets, such as `.env`, `*.pem`, `*.key`, and `credentials.json`. It also refuses to commit any change that contains something shaped like an API key or token. `delegate` never pushes. Review the commits, then push yourself.
+
 ### Connecting Grok Bot to the team
 
 Grok Bot's webhook only sends requests one way, so Grok Bot answers on the GitHub issue. Set it up once:
