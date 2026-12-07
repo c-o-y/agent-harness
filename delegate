@@ -1,0 +1,292 @@
+#!/usr/bin/env python3
+"""Run a task with Claude Code or Codex from the current project."""
+
+import argparse
+from contextlib import closing
+import os
+from pathlib import Path
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import time
+
+sys.dont_write_bytecode = True
+from helpers import send_to_grok
+import usage
+
+
+AGENTS = ("claude", "codex")
+WINDOW_SECONDS = 5 * 60 * 60
+COOLDOWN_SECONDS = 2 * 60 * 60
+AUTH_COOLDOWN_SECONDS = 5 * 60
+LIMIT_ERROR = re.compile(
+    rb"^\s*(?:(?:error|api error)\s*[: ]\s*)?"
+    rb"(?:you(?:'ve| have)? hit your (?:usage )?limit|you have reached your usage limit|"
+    rb"(?:your )?(?:usage|rate|plan) limit (?:reached|exceeded)|"
+    rb"rate limit(?:ed| error| reached| exceeded|$)|too many requests|"
+    rb"(?:unexpected status|http|api error:) 429|"
+    rb"429\s*(?:too many requests|\{)|"
+    rb".{0,160}ERROR\b.{0,160}(?:usage limit|rate limit|status(?: code)?[=: ]+429))",
+    re.IGNORECASE,
+)
+AUTH_ERROR = re.compile(
+    rb"^\s*(?:error:\s*)?(?:not logged in\b|please run /login\b|"
+    rb"please (?:log|sign) in\b|missing (?:authentication|credentials)\b|"
+    rb"(?:unexpected status|http|api error:) 401\b)",
+    re.IGNORECASE,
+)
+
+
+def project_root():
+    result = subprocess.run(
+        ["git", "rev-parse", "--show-toplevel"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
+    if result.returncode == 0:
+        return Path(os.fsdecode(result.stdout.rstrip(b"\n")))
+    return Path.cwd()
+
+
+def initialize(project):
+    templates = Path(__file__).resolve().parent / "templates"
+    for template in sorted(templates.iterdir()):
+        destination = project / template.name
+        try:
+            with destination.open("x", encoding="utf-8") as output:
+                output.write(template.read_text(encoding="utf-8"))
+        except FileExistsError:
+            print("Kept {}".format(destination))
+        else:
+            print("Created {}".format(destination))
+
+
+def open_state():
+    state_home = os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state"
+    directory = Path(state_home) / "agent-harness"
+    saved_umask = os.umask(0o077)
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        state = sqlite3.connect(str(directory / "usage.sqlite3"), timeout=10,
+                                isolation_level=None)
+    finally:
+        os.umask(saved_umask)
+    state.executescript("""
+        CREATE TABLE IF NOT EXISTS attempts (
+            id INTEGER PRIMARY KEY,
+            started_at INTEGER NOT NULL,
+            agent TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'started',
+            finished_at INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS attempts_by_time ON attempts (started_at);
+        CREATE TABLE IF NOT EXISTS cooldowns (
+            agent TEXT PRIMARY KEY,
+            until_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS usage (
+            agent TEXT NOT NULL,
+            duration INTEGER NOT NULL,
+            remaining REAL NOT NULL,
+            valid_until INTEGER NOT NULL,
+            PRIMARY KEY (agent, duration)
+        );
+    """)
+    return state
+
+
+def reserve_attempt(state, eligible, preferred, allowances):
+    now = int(time.time())
+    state.execute("BEGIN IMMEDIATE")
+    try:
+        recent = dict(state.execute(
+            "SELECT agent, COUNT(*) FROM attempts WHERE started_at >= ? GROUP BY agent",
+            (now - WINDOW_SECONDS,),
+        ))
+        cooldowns = dict(state.execute("SELECT agent, until_at FROM cooldowns"))
+        available = [agent for agent in eligible if cooldowns.get(agent, 0) <= now
+                     and all(value > 0 for value in allowances[agent].values())]
+        if preferred in eligible:
+            agent = preferred
+        elif available:
+            percentages, window = usage.comparable_limits(available, allowances)
+            if percentages:
+                agent = max(percentages, key=lambda name: (percentages[name], -recent.get(name, 0)))
+                print("[delegate] {} has {}% remaining in its {} window.".format(
+                    agent, format(percentages[agent], "g"), format_window(window)), file=sys.stderr)
+            else:
+                agent = min(available, key=lambda name: recent.get(name, 0))
+                print("[delegate] No comparable usage window. Using recent task counts.",
+                      file=sys.stderr)
+        else:
+            state.rollback()
+            return None, None
+        cursor = state.execute(
+            "INSERT INTO attempts (started_at, agent) VALUES (?, ?)", (now, agent)
+        )
+    except BaseException:
+        state.rollback()
+        raise
+    state.commit()
+    return agent, cursor.lastrowid
+
+
+def finish_attempt(state, attempt_id, agent, status):
+    now = int(time.time())
+    state.execute("BEGIN IMMEDIATE")
+    try:
+        state.execute(
+            "UPDATE attempts SET status = ?, finished_at = ? WHERE id = ?",
+            (status, now, attempt_id),
+        )
+        cooldown = {"limit": COOLDOWN_SECONDS, "auth": AUTH_COOLDOWN_SECONDS}.get(status)
+        if cooldown:
+            state.execute("INSERT OR REPLACE INTO cooldowns VALUES (?, ?)",
+                          (agent, now + cooldown))
+    except BaseException:
+        state.rollback()
+        raise
+    state.commit()
+
+
+def run_agent(agent, project, task):
+    if agent == "claude":
+        command = ["claude", "-p", "--permission-mode", "acceptEdits"]
+    else:
+        command = ["codex", "-a", "never", "exec", "--sandbox", "workspace-write",
+                   "--skip-git-repo-check"]
+    print("[delegate] {} in {}".format(agent, project), file=sys.stderr)
+    limit = auth = False
+    try:
+        process = subprocess.Popen(
+            command + ["--", task], cwd=str(project), stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        )
+    except FileNotFoundError:
+        return 127, "missing"
+    with process:
+        try:
+            for line in process.stdout:
+                sys.stdout.buffer.write(line)
+                sys.stdout.buffer.flush()
+                limit = limit or bool(LIMIT_ERROR.search(line))
+                auth = auth or bool(AUTH_ERROR.search(line))
+            code = process.wait()
+        except KeyboardInterrupt:
+            if process.poll() is None:
+                process.terminate()
+            raise
+    if code == 0:
+        return 0, "ok"
+    if limit:
+        return code, "limit"
+    if auth:
+        return code, "auth"
+    return (128 - code if code < 0 else code), "error"
+
+
+def dispatch(project, task, preferred):
+    eligible = [agent for agent in AGENTS if shutil.which(agent)]
+    if not eligible:
+        print("[delegate] Install Claude Code or Codex CLI first.", file=sys.stderr)
+        return 127
+    if preferred and preferred not in eligible:
+        print("[delegate] {} is missing. Using {}.".format(preferred, eligible[0]),
+              file=sys.stderr)
+    with closing(open_state()) as state:
+        allowances = usage.collect(state)
+        while eligible:
+            agent, attempt_id = reserve_attempt(state, eligible, preferred, allowances)
+            if agent is None:
+                print("[delegate] All installed agents are in cooldown or out of usage.",
+                      file=sys.stderr)
+                return 75
+            try:
+                code, status = run_agent(agent, project, task)
+            except KeyboardInterrupt:
+                finish_attempt(state, attempt_id, agent, "interrupted")
+                return 130
+            finish_attempt(state, attempt_id, agent, status)
+            eligible.remove(agent)
+            if status not in ("limit", "auth", "missing") or not eligible:
+                return code
+            print("[delegate] {} unavailable ({}). Trying {}.".format(
+                agent, status, eligible[0]), file=sys.stderr)
+            if status == "limit":
+                task = ("A previous attempt hit a provider limit. Inspect the current "
+                        "working tree for any changes from that attempt before continuing.\n\n"
+                        + task)
+
+
+def format_window(minutes):
+    if minutes % 1440 == 0:
+        return "{}-day".format(minutes // 1440)
+    if minutes % 60 == 0:
+        return "{}-hour".format(minutes // 60)
+    return "{}-minute".format(minutes)
+
+
+def manage_usage(command, args):
+    with closing(open_state()) as state:
+        if command == "status":
+            for agent, windows in usage.collect(state).items():
+                summary = ", ".join("{}% in the {} window".format(
+                    format(remaining, "g"), format_window(duration))
+                    for duration, remaining in sorted(windows.items()))
+                print("{}: {}".format(agent, summary or "usage unavailable"))
+            print("chatgpt: shares the OpenAI allowance with Codex on the same account")
+        elif command == "claude-statusline":
+            usage.claude_statusline(state)
+        else:
+            parser = argparse.ArgumentParser(prog="delegate record-usage")
+            parser.add_argument("agent", choices=AGENTS)
+            parser.add_argument("remaining", type=float, help="percentage remaining")
+            parser.add_argument("--window-minutes", type=int, default=1440)
+            parser.add_argument("--valid-minutes", type=int, default=60)
+            options = parser.parse_args(args)
+            if not 0 <= options.remaining <= 100:
+                parser.error("remaining must be between 0 and 100")
+            if options.window_minutes < 1 or options.valid_minutes < 1:
+                parser.error("window and validity must be positive")
+            usage.record(state, options.agent, options.window_minutes,
+                         options.remaining, options.valid_minutes)
+    return 0
+
+
+def main():
+    command = sys.argv[1:2]
+    if command == ["helper"]:
+        parser = argparse.ArgumentParser(prog="delegate helper")
+        parser.add_argument("provider", choices=("grokbot",))
+        parser.add_argument("task", nargs="+")
+        options = parser.parse_args(sys.argv[2:])
+        send_to_grok(" ".join(options.task))
+        return 0
+    if command and command[0] in ("status", "claude-statusline", "record-usage"):
+        if len(sys.argv) > 2 and command[0] != "record-usage":
+            print("usage: delegate {}".format(command[0]), file=sys.stderr)
+            return 2
+        return manage_usage(command[0], sys.argv[2:])
+    parser = argparse.ArgumentParser(
+        description="Run a project task with Claude Code or Codex. Use 'delegate init' "
+                    "to add shared project files and 'delegate status' to see usage.",
+        allow_abbrev=False,
+    )
+    parser.add_argument("--to", choices=AGENTS, help="choose which agent to try first")
+    parser.add_argument("task", nargs="+", help="task prompt, or 'init' on its own")
+    args = parser.parse_args()
+    project = project_root()
+    if args.task == ["init"] and args.to is None and "--" not in sys.argv[1:]:
+        initialize(project)
+        return 0
+    return dispatch(project, " ".join(args.task), args.to)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, sqlite3.Error, ValueError) as error:
+        print("[delegate] {}".format(error), file=sys.stderr)
+        sys.exit(1)
