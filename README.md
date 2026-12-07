@@ -4,18 +4,26 @@ Use one terminal command to send coding tasks to Claude Code or Codex from any p
 
 ## Install
 
-You need Git, Python 3.6 or newer, and at least one signed-in CLI. Keep this repository checked out and symlink its executable into a directory on your PATH. For example, on an Apple Silicon Mac with Homebrew:
+You need Git, Python 3.6 or newer, and at least one signed-in CLI: Claude Code, Codex, or both. Team mode also needs the GitHub CLI (`brew install gh`, then `gh auth login`).
+
+Clone the harness into your home folder and link `delegate` into a folder on your PATH. On an Apple Silicon Mac with Homebrew:
 
 ```sh
-chmod u+x delegate
-ln -s "$(pwd)/delegate" /opt/homebrew/bin/delegate
+git clone https://github.com/c-o-y/agent-harness ~/agent-harness
+chmod u+x ~/agent-harness/delegate
+ln -sf ~/agent-harness/delegate /opt/homebrew/bin/delegate
+delegate status
 ```
 
-Run that command from the harness checkout. To update the tool, pull the latest changes into that checkout.
+You never need to `cd` into `~/agent-harness` to use the tool. `delegate` works from any folder. To update it:
+
+```sh
+cd ~/agent-harness && git pull
+```
 
 ## Use
 
-From the project you want to work on:
+`cd` into the project you want the agents to work on, then run:
 
 ```sh
 delegate init
