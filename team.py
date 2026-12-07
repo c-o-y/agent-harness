@@ -46,6 +46,8 @@ Thread so far (oldest first):
 {thread}
 
 Decide the next step. Don't edit files yourself in this turn.
+The harness commits each member's changes for them after their turn, so never
+assign staging or committing. Split work across members when it divides cleanly.
 Write a short plan, then one line per assignment in exactly this form:
 ASSIGN claude: <task>
 ASSIGN codex: <task>
@@ -66,7 +68,8 @@ Thread so far (oldest first):
 Your assignment from the lead:
 {task}
 
-Do the assignment. Keep changes scoped to it. Then reply with a short report:
+Do the assignment. Keep changes scoped to it. Don't stage or commit: the
+harness commits your changes for you after this turn. Then reply with a short report:
 what you did, which files changed, and anything a teammate needs to know.
 Your reply is posted to the team thread.
 """
@@ -123,6 +126,34 @@ def render(issue):
     if len(text) > THREAD_LIMIT:
         text = "(earlier messages cut)\n\n" + text[-THREAD_LIMIT:]
     return text
+
+
+def git(project, *args):
+    return subprocess.run(["git"] + list(args), cwd=str(project),
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+
+def commit_changes(project, agent, task):
+    """Commit whatever a member changed, so agents never need git permission.
+
+    Returns the short commit summary, or None if nothing changed or this
+    isn't a Git repo.
+    """
+    if git(project, "rev-parse", "--is-inside-work-tree").returncode != 0:
+        return None
+    if not git(project, "status", "--porcelain").stdout.strip():
+        return None
+    subject = "[{}] {}".format(agent, " ".join(task.split())[:60])
+    if git(project, "add", "-A").returncode != 0:
+        return None
+    result = git(project, "commit", "-q", "-m", subject,
+                 "-m", "Made in delegate team mode.")
+    if result.returncode != 0:
+        print("[team] Commit failed: {}".format(
+            result.stderr.decode("utf-8", "replace").strip()), file=sys.stderr)
+        return None
+    head = git(project, "log", "-1", "--format=%h %s").stdout.decode("utf-8", "replace")
+    return head.strip()
 
 
 def parse_time(value):
@@ -292,6 +323,9 @@ class Team:
                 label = agent if agent == name else "{} (for {})".format(agent, name)
                 if status != "ok":
                     report = "Failed with '{}'.\n\n{}".format(status, report[-2000:])
+                commit = commit_changes(self.project, agent, task)
+                if commit:
+                    report += "\n\nCommitted by delegate: `{}`".format(commit)
                 post(self.project, number, label, report)
 
         post(self.project, number, "delegate",
