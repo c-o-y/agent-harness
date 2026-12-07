@@ -63,7 +63,7 @@ The team uses a GitHub issue in that repo as its shared thread. Each turn posts 
 Each round works like this:
 
 1. **The agent with more usage left leads.** The lead reads the thread in read-only mode, posts a plan, and assigns work with `ASSIGN claude: ...`, `ASSIGN codex: ...`, or `ASSIGN grokbot: ...` lines. The lead sees each agent's remaining usage and should give heavy work to whichever has more left.
-2. **Members do their parts in turn.** Claude and Codex run on your machine, can edit the project, and post a report. Grok Bot gets the question through its webhook and replies on the issue.
+2. **Members do their parts in turn.** Claude and Codex run on your machine, can edit the project, and post a report. After each turn, `delegate` commits that member's changes as `[claude] <task>` or `[codex] <task>`, so the agents never need permission to run git. Grok Bot gets the question through its webhook and replies on the issue.
 3. **Spending stays balanced.** If an assigned agent is out of usage or cooling down, the other one takes the work, and the post says so, for example `codex (for claude)`.
 4. **The lead reviews.** It assigns more work or ends the run with `DONE: <summary>`. A run stops after `--rounds` rounds, 4 by default.
 
