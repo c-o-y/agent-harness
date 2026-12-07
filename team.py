@@ -194,7 +194,7 @@ def git(project, *args):
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
 
-def commit_changes(project, agent, task):
+def commit_changes(project, agent, task, how="team mode"):
     """Commit whatever a member changed, so agents never need git permission.
 
     Returns the short commit summary, or None if nothing changed or this
@@ -222,7 +222,7 @@ def commit_changes(project, agent, task):
     if not git(project, "diff", "--cached", "--name-only").stdout.strip():
         return None
     result = git(project, "commit", "-q", "-m", subject,
-                 "-m", "Made in delegate team mode.")
+                 "-m", "Made in delegate {}.".format(how))
     if result.returncode != 0:
         print("[team] Commit failed: {}".format(
             result.stderr.decode("utf-8", "replace").strip()), file=sys.stderr)
