@@ -12,7 +12,16 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def send_to_grok(task):
+def grok_configured():
+    return bool(os.environ.get("GROKBOT_WEBHOOK_URL") and os.environ.get("GROKBOT_WEBHOOK_KEY"))
+
+
+def send_to_grok(task, extra=None):
+    """POST a request to the Grok Bot routine. extra adds fields to the JSON body.
+
+    In team mode extra carries issue_url, so the routine knows which GitHub
+    issue to read and reply on.
+    """
     endpoint = os.environ.get("GROKBOT_WEBHOOK_URL")
     key = os.environ.get("GROKBOT_WEBHOOK_KEY")
     if not endpoint or not key:
@@ -20,7 +29,9 @@ def send_to_grok(task):
     parsed = urllib.parse.urlsplit(endpoint)
     if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
         raise ValueError("Use the HTTPS webhook URL shown in your Grok Bot routine.")
-    body = json.dumps({"task": task, "role": "advisory helper"}).encode("utf-8")
+    payload = {"task": task, "role": "advisory helper"}
+    payload.update(extra or {})
+    body = json.dumps(payload).encode("utf-8")
     request = urllib.request.Request(
         endpoint, data=body, method="POST",
         headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"},

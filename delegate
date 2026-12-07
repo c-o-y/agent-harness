@@ -10,6 +10,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 
 sys.dont_write_bytecode = True
@@ -133,6 +134,12 @@ def reserve_attempt(state, eligible, preferred, allowances):
     return agent, cursor.lastrowid
 
 
+def start_attempt(state, agent):
+    cursor = state.execute("INSERT INTO attempts (started_at, agent) VALUES (?, ?)",
+                           (int(time.time()), agent))
+    return cursor.lastrowid
+
+
 def finish_attempt(state, attempt_id, agent, status):
     now = int(time.time())
     state.execute("BEGIN IMMEDIATE")
@@ -151,14 +158,28 @@ def finish_attempt(state, attempt_id, agent, status):
     state.commit()
 
 
-def run_agent(agent, project, task):
+def run_agent(agent, project, task, read_only=False, reply=None):
+    """Run one agent headless and stream its output.
+
+    read_only keeps the agent from editing files (used for the team lead).
+    If reply is a list, the agent's final message is appended to it.
+    """
+    last_message = None
     if agent == "claude":
-        command = ["claude", "-p", "--permission-mode", "acceptEdits"]
+        mode = "plan" if read_only else "acceptEdits"
+        command = ["claude", "-p", "--permission-mode", mode]
     else:
-        command = ["codex", "-a", "never", "exec", "--sandbox", "workspace-write",
+        sandbox = "read-only" if read_only else "workspace-write"
+        command = ["codex", "-a", "never", "exec", "--sandbox", sandbox,
                    "--skip-git-repo-check"]
-    print("[delegate] {} in {}".format(agent, project), file=sys.stderr)
+        if reply is not None:
+            handle, last_message = tempfile.mkstemp(prefix="delegate-codex-")
+            os.close(handle)
+            command += ["--output-last-message", last_message]
+    print("[delegate] {} in {}{}".format(agent, project, " (read only)" if read_only else ""),
+          file=sys.stderr)
     limit = auth = False
+    captured = []
     try:
         process = subprocess.Popen(
             command + ["--", task], cwd=str(project), stdin=subprocess.DEVNULL,
@@ -166,18 +187,31 @@ def run_agent(agent, project, task):
         )
     except FileNotFoundError:
         return 127, "missing"
-    with process:
-        try:
-            for line in process.stdout:
-                sys.stdout.buffer.write(line)
-                sys.stdout.buffer.flush()
-                limit = limit or bool(LIMIT_ERROR.search(line))
-                auth = auth or bool(AUTH_ERROR.search(line))
-            code = process.wait()
-        except KeyboardInterrupt:
-            if process.poll() is None:
-                process.terminate()
-            raise
+    try:
+        with process:
+            try:
+                for line in process.stdout:
+                    sys.stdout.buffer.write(line)
+                    sys.stdout.buffer.flush()
+                    captured.append(line)
+                    limit = limit or bool(LIMIT_ERROR.search(line))
+                    auth = auth or bool(AUTH_ERROR.search(line))
+                code = process.wait()
+            except KeyboardInterrupt:
+                if process.poll() is None:
+                    process.terminate()
+                raise
+        if reply is not None:
+            text = ""
+            if last_message and os.path.exists(last_message):
+                with open(last_message, encoding="utf-8", errors="replace") as handle:
+                    text = handle.read().strip()
+            if not text:
+                text = b"".join(captured).decode("utf-8", "replace").strip()
+            reply.append(text)
+    finally:
+        if last_message and os.path.exists(last_message):
+            os.remove(last_message)
     if code == 0:
         return 0, "ok"
     if limit:
@@ -255,8 +289,51 @@ def manage_usage(command, args):
     return 0
 
 
+def run_team(args):
+    import types
+    import team
+    parser = argparse.ArgumentParser(
+        prog="delegate team",
+        description="Have Claude, Codex and Grok Bot work one goal together through a "
+                    "GitHub issue in this repo. The agent with more usage left leads each round.",
+    )
+    parser.add_argument("goal", nargs="*", help="what the team should accomplish")
+    parser.add_argument("--issue", help="continue an existing team issue by number")
+    parser.add_argument("--rounds", type=int, default=4, help="most lead rounds (default 4)")
+    parser.add_argument("--grok-timeout", type=int, default=10,
+                        help="minutes to wait for a Grok Bot reply (default 10)")
+    parser.add_argument("--no-grok", action="store_true", help="leave Grok Bot out")
+    options = parser.parse_args(args)
+    goal = " ".join(options.goal).strip()
+    if not goal and not options.issue:
+        parser.error("give a goal, or --issue to continue one")
+    harness = types.SimpleNamespace(
+        run_agent=run_agent, start_attempt=start_attempt, finish_attempt=finish_attempt,
+        format_window=format_window, WINDOW_SECONDS=WINDOW_SECONDS,
+        grok_configured=team_grok_configured,
+    )
+    try:
+        crew = team.Team(project_root(), goal, harness, rounds=max(1, options.rounds),
+                         grok_timeout=max(1, options.grok_timeout) * 60,
+                         use_grok=not options.no_grok)
+        with closing(open_state()) as state:
+            return crew.run(state, options.issue)
+    except team.TeamError as error:
+        print("[team] {}".format(error), file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+
+
+def team_grok_configured():
+    from helpers import grok_configured
+    return grok_configured()
+
+
 def main():
     command = sys.argv[1:2]
+    if command == ["team"]:
+        return run_team(sys.argv[2:])
     if command == ["helper"]:
         parser = argparse.ArgumentParser(prog="delegate helper")
         parser.add_argument("provider", choices=("grokbot",))
