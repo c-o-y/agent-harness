@@ -29,11 +29,13 @@ The command runs from the root of the current Git repo, or from the current dire
 
 ## How it picks a lead
 
-The dispatcher compares percentages remaining, using a 24-hour window when the eligible agents report one. Otherwise it uses their shortest common reported window. An exhausted window makes the agent unavailable. When usage is available for only one agent, it uses that agent's reported headroom. With no comparable data, or to break a tie, it uses the last five hours of task counts. `--to` chooses which agent to try first.
+The dispatcher reads live usage for both agents before every task. For each agent it takes the window it shares with the other agent that has the least remaining, usually the 5-hour or weekly window, and the agent with more left on that window leads. An exhausted window makes the agent unavailable. If either agent's usage can't be read, it uses the last five hours of task counts, so it doesn't keep choosing the one agent it can see. `--to` chooses which agent to try first.
 
 The Codex CLI supplies live usage through its App Server. On the same ChatGPT Plus, Pro, or Business account, ChatGPT and Codex share an allowance. The dispatcher uses Codex as the terminal runner for that allowance. See the [OpenAI usage guide](https://help.openai.com/en/articles/20001625-understanding-chatgpt-and-codex-usage-limits).
 
-For Claude, the dispatcher accepts Claude Code's [status line usage payload](https://code.claude.com/docs/en/statusline). If you don't have a custom status line, you can set `statusLine` in your Claude Code settings:
+For Claude, the dispatcher reads the same plan usage that `/usage` shows in Claude Code. It reads Claude Code's saved sign-in, from the macOS Keychain or `~/.claude/.credentials.json`, and sends it only to `api.anthropic.com`. It never refreshes or changes that sign-in. The first time it reads the Keychain, macOS may ask you to allow access. Choose **Always Allow**. This endpoint is undocumented and could change. If a reading fails, the dispatcher falls back to the sources below.
+
+As a backup, the dispatcher also accepts Claude Code's [status line usage payload](https://code.claude.com/docs/en/statusline). If you don't have a custom status line, you can set `statusLine` in your Claude Code settings:
 
 ```json
 {"statusLine":{"type":"command","command":"/opt/homebrew/bin/delegate claude-statusline"}}
