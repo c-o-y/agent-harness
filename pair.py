@@ -287,16 +287,17 @@ class Pair:
                                 file=sys.stderr, flush=True)
 
                 active = [s for s in self.seats.values() if not s.out_of_usage and not s.failed]
-                both_done = all(self.done(db, s.name) for s in self.seats.values())
+                all_done = bool(active) and all(self.done(db, s.name) for s in active)
                 unread = any(self.has_unread(db, s.name) for s in active)
                 running = any(s.process is not None for s in active)
-                if both_done and not unread:
+                if all_done and not unread:
                     for seat in active:
                         if seat.process is not None:
                             seat.process.terminate()
                             self.finished(seat)
                     self.show(db, last_id)
-                    return self.wrap_up(db, "Both agents marked done.")
+                    who = "Both agents" if len(active) == 2 else active[0].name
+                    return self.wrap_up(db, who + " marked done.")
 
                 for seat in active:
                     if seat.process is None and (self.has_unread(db, seat.name) or
